@@ -1,13 +1,15 @@
 import asyncio
 import html
+import io
 import logging
 import os
 import random
 import re
 import time
 
+import segno
 from dotenv import load_dotenv
-from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.ext import (
     Application,
@@ -54,7 +56,7 @@ DEAD_SESSION_ERRORS = (
 
 HELP = (
     "<b>Commands</b>\n"
-    "/addaccount – log in a userbot account\n"
+    "/addaccount – log in a userbot account by QR code\n"
     "/accounts – list accounts\n"
     "/delaccount &lt;id&gt; – log out and remove an account\n\n"
     "/addad – save the next text message as an ad\n"
@@ -102,7 +104,13 @@ async def ask(update: Update, text: str):
 
 async def drop_pending(user_id: int):
     state = pending.pop(user_id, None)
-    if state and state.get("client"):
+    if not state:
+        return
+    task = state.get("task")
+    if task and task is not asyncio.current_task():
+        task.cancel()
+    await delete_qr(state)
+    if state.get("client"):
         try:
             await state["client"].disconnect()
         except Exception:
@@ -127,61 +135,85 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------- accounts ----------
 
+QR_TTL = 300
+
+
 @admin_only
 @control_only
 async def cmd_addaccount(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await drop_pending(update.effective_user.id)
-    pending[update.effective_user.id] = {"step": "phone"}
-    await ask(update, "Reply with the phone number with country code, e.g. +919876543210\n/cancel to stop.")
-
-
-async def login_phone(update: Update, state: dict, text: str):
-    phone = "+" + re.sub(r"\D", "", text)
-    if len(phone) < 8:
-        await update.message.reply_text("That doesn't look like a phone number. Try again or /cancel.")
-        return
+    uid = update.effective_user.id
+    await drop_pending(uid)
     client = new_client()
     await client.connect()
     try:
-        sent = await client.send_code_request(phone)
-    except errors.PhoneNumberInvalidError:
+        qr = await client.qr_login()
+    except Exception as e:
         await client.disconnect()
-        await update.message.reply_text("Invalid phone number. Try again or /cancel.")
+        await update.message.reply_text(f"Couldn't start QR login: {e}")
         return
-    except errors.FloodWaitError as e:
-        await client.disconnect()
-        pending.pop(update.effective_user.id, None)
-        await update.message.reply_text(f"Telegram says wait {e.seconds}s before requesting another code.")
-        return
-    state.update(step="code", client=client, phone=phone, hash=sent.phone_code_hash)
-    await ask(
-        update,
-        "Code sent to that account's Telegram app.\n"
-        "Reply with it <b>with spaces</b>, e.g. <code>1 2 3 4 5</code> "
-        "(Telegram cancels codes that are forwarded as-is). I'll delete your message.",
-    )
+    state = {"step": "qr", "client": client}
+    pending[uid] = state
+    state["photo"] = await update.effective_chat.send_photo(qr_png(qr.url), caption=QR_CAPTION)
+    state["task"] = context.application.create_task(qr_wait(update, state, qr))
 
 
-async def login_code(update: Update, state: dict, text: str):
-    code = re.sub(r"\D", "", text)
+QR_CAPTION = (
+    "Scan this QR code with the account you want to add:\n"
+    "Telegram app → Settings → Devices → Link Desktop Device.\n"
+    "The code refreshes by itself. /cancel to stop."
+)
+
+
+def qr_png(url: str) -> io.BytesIO:
+    buf = io.BytesIO()
+    segno.make(url, error="m").save(buf, kind="png", scale=10, border=4)
+    buf.seek(0)
+    buf.name = "qr.png"
+    return buf
+
+
+async def delete_qr(state: dict):
+    photo = state.pop("photo", None)
+    if photo:
+        try:
+            await photo.delete()
+        except Exception:
+            pass
+
+
+async def qr_wait(update: Update, state: dict, qr):
+    uid = update.effective_user.id
+    deadline = time.monotonic() + QR_TTL
     try:
-        await update.message.delete()
-    except Exception:
-        pass
-    client: TelegramClient = state["client"]
-    try:
-        await client.sign_in(phone=state["phone"], code=code, phone_code_hash=state["hash"])
+        while True:
+            try:
+                await qr.wait()
+                break
+            except asyncio.TimeoutError:
+                if time.monotonic() > deadline:
+                    await delete_qr(state)
+                    await drop_pending(uid)
+                    await update.effective_chat.send_message("QR code expired. Run /addaccount again.")
+                    return
+                await qr.recreate()
+                try:
+                    await state["photo"].edit_media(InputMediaPhoto(qr_png(qr.url), caption=QR_CAPTION))
+                except Exception:
+                    log.exception("QR refresh failed")
     except errors.SessionPasswordNeededError:
+        await delete_qr(state)
         state["step"] = "password"
         await ask(update, "This account has 2FA. Reply with its password (I'll delete your message).")
         return
-    except errors.PhoneCodeInvalidError:
-        await ask(update, "Wrong code. Reply with it again or /cancel.")
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log.exception("QR login failed")
+        await delete_qr(state)
+        await drop_pending(uid)
+        await update.effective_chat.send_message(f"QR login failed: {e}\nRun /addaccount again.")
         return
-    except errors.PhoneCodeExpiredError:
-        await drop_pending(update.effective_user.id)
-        await update.effective_chat.send_message("Code expired. Run /addaccount again.")
-        return
+    await delete_qr(state)
     await finish_login(update, state)
 
 
@@ -203,14 +235,15 @@ async def finish_login(update: Update, state: dict):
     client: TelegramClient = state["client"]
     me = await client.get_me()
     name = " ".join(x for x in (me.first_name, me.last_name) if x) or str(me.id)
-    acc = db.save_account(state["phone"], me.id, name, client.session.save())
+    phone = f"+{me.phone}" if me.phone else str(me.id)
+    acc = db.save_account(phone, me.id, name, client.session.save())
     old = clients.pop(acc["id"], None)
     if old and old is not client:
         await old.disconnect()
     clients[acc["id"]] = client
     pending.pop(update.effective_user.id, None)
     await update.effective_chat.send_message(
-        f"Logged in: <b>{html.escape(name)}</b> ({state['phone']}) as account #{acc['id']}.",
+        f"Logged in: <b>{html.escape(name)}</b> ({phone}) as account #{acc['id']}.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -582,11 +615,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     step = state["step"]
     try:
-        if step == "phone":
-            await login_phone(update, state, text)
-        elif step == "code":
-            await login_code(update, state, text)
-        elif step == "password":
+        if step == "password":
             await login_password(update, state, text)
         elif step == "ad":
             ad_id = db.add_ad(update.message.text_html)
