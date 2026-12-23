@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 import html
 import io
 import logging
@@ -6,6 +7,7 @@ import os
 import random
 import re
 import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import segno
 from dotenv import load_dotenv
@@ -21,8 +23,8 @@ from telegram.ext import (
 )
 from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
-from telethon.tl.functions.channels import GetForumTopicsRequest, JoinChannelRequest
-from telethon.tl.functions.messages import ImportChatInviteRequest
+from telethon.tl.functions.channels import GetForumTopicsRequest, GetFullChannelRequest, JoinChannelRequest
+from telethon.tl.functions.messages import ExportChatInviteRequest, GetFullChatRequest, ImportChatInviteRequest
 
 import db
 
@@ -34,6 +36,13 @@ API_HASH = os.environ["API_HASH"]
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
 CONTROL_CHAT_ID = int(os.getenv("CONTROL_CHAT_ID", "-1004407796718"))
 GAP_SECONDS = int(os.getenv("GAP_SECONDS", "60"))
+DAILY_TZ_NAME = os.getenv("DAILY_TIMEZONE", "Asia/Kolkata")
+try:
+    DAILY_TZ = ZoneInfo(DAILY_TZ_NAME)
+except ZoneInfoNotFoundError:
+    DAILY_TZ = timezone(timedelta(hours=5, minutes=30))
+ACCOUNT_SEND_GAP = 3
+DAILY_LAST_DATE_KEY = "daily_last_date"
 MAX_FLOOD_WAIT = 300
 GENERAL_TOPIC_ID = 1
 
@@ -66,6 +75,7 @@ HELP = (
     "/groups – list groups\n"
     "/delgroup &lt;id&gt; – remove a group\n\n"
     "/post – pick a group; every logged-in account sends one ad, {gap}s apart\n"
+    "/daily – multitask all accounts across every group (once per day, resets 12 AM)\n"
     "/cancel – cancel the current step"
 )
 
@@ -154,7 +164,7 @@ async def cmd_addaccount(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = {"step": "qr", "client": client}
     pending[uid] = state
     state["photo"] = await update.effective_chat.send_photo(qr_png(qr.url), caption=QR_CAPTION)
-    state["task"] = context.application.create_task(qr_wait(update, state, qr))
+    state["task"] = context.application.create_task(qr_wait(update, context, state, qr))
 
 
 QR_CAPTION = (
@@ -181,7 +191,7 @@ async def delete_qr(state: dict):
             pass
 
 
-async def qr_wait(update: Update, state: dict, qr):
+async def qr_wait(update: Update, context: ContextTypes.DEFAULT_TYPE, state: dict, qr):
     uid = update.effective_user.id
     deadline = time.monotonic() + QR_TTL
     try:
@@ -214,10 +224,10 @@ async def qr_wait(update: Update, state: dict, qr):
         await update.effective_chat.send_message(f"QR login failed: {e}\nRun /addaccount again.")
         return
     await delete_qr(state)
-    await finish_login(update, state)
+    await finish_login(update, context, state)
 
 
-async def login_password(update: Update, state: dict, text: str):
+async def login_password(update: Update, context: ContextTypes.DEFAULT_TYPE, state: dict, text: str):
     try:
         await update.message.delete()
     except Exception:
@@ -228,10 +238,49 @@ async def login_password(update: Update, state: dict, text: str):
     except errors.PasswordHashInvalidError:
         await ask(update, "Wrong 2FA password. Reply with it again or /cancel.")
         return
-    await finish_login(update, state)
+    await finish_login(update, context, state)
 
 
-async def finish_login(update: Update, state: dict):
+async def join_all_groups_for_account(app: Application, chat_id: int, acc: dict, client: TelegramClient, groups: list[dict]):
+    status = await app.bot.send_message(
+        chat_id,
+        f"Account #{acc['id']}: joining {len(groups)} saved group(s)…",
+    )
+    joined = 0
+    failed_titles = []
+    for idx, g in enumerate(groups):
+        if acc["id"] not in clients or clients.get(acc["id"]) is not client:
+            break
+        try:
+            await resolve_group(client, g, bot=app.bot)
+            joined += 1
+        except errors.FloodWaitError as e:
+            if e.seconds <= MAX_FLOOD_WAIT:
+                await asyncio.sleep(e.seconds + 1)
+                try:
+                    await resolve_group(client, g, bot=app.bot)
+                    joined += 1
+                except Exception as e2:
+                    log.warning("account #%s couldn't join %s: %s", acc["id"], g["chat_id"], e2)
+                    failed_titles.append(g["title"] or str(g["chat_id"]))
+            else:
+                log.warning("account #%s flood wait %ss joining %s", acc["id"], e.seconds, g["chat_id"])
+                failed_titles.append(g["title"] or str(g["chat_id"]))
+        except Exception as e:
+            log.warning("account #%s couldn't join %s: %s", acc["id"], g["chat_id"], e)
+            failed_titles.append(g["title"] or str(g["chat_id"]))
+        if idx + 1 < len(groups):
+            await asyncio.sleep(3)
+    msg = f"Account #{acc['id']}: joined {joined}/{len(groups)} saved group(s)."
+    if failed_titles:
+        msg += "\nCouldn't join: " + ", ".join(failed_titles[:10])
+    try:
+        await status.edit_text(msg)
+    except Exception:
+        pass
+
+
+async def finish_login(update: Update, context: ContextTypes.DEFAULT_TYPE, state: dict):
     client: TelegramClient = state["client"]
     me = await client.get_me()
     name = " ".join(x for x in (me.first_name, me.last_name) if x) or str(me.id)
@@ -246,6 +295,11 @@ async def finish_login(update: Update, state: dict):
         f"Logged in: <b>{html.escape(name)}</b> ({phone}) as account #{acc['id']}.",
         parse_mode=ParseMode.HTML,
     )
+    groups = db.list_groups()
+    if groups:
+        context.application.create_task(
+            join_all_groups_for_account(context.application, update.effective_chat.id, acc, client, groups)
+        )
 
 
 @admin_only
@@ -400,19 +454,7 @@ async def cmd_delgroup(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------- posting ----------
 
-async def resolve_group(client: TelegramClient, group: dict):
-    try:
-        return await client.get_input_entity(group["chat_id"])
-    except (ValueError, TypeError):
-        pass
-    await client.get_dialogs(limit=300)
-    try:
-        return await client.get_input_entity(group["chat_id"])
-    except (ValueError, TypeError):
-        pass
-    link = group.get("link")
-    if not link:
-        raise RuntimeError("not a member of the group")
+async def join_by_link(client: TelegramClient, link: str):
     m = re.search(r"t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", link)
     try:
         if m:
@@ -421,8 +463,117 @@ async def resolve_group(client: TelegramClient, group: dict):
             await client(JoinChannelRequest(link.rstrip("/").rsplit("/", 1)[-1]))
     except errors.UserAlreadyParticipantError:
         pass
+
+
+async def fetch_fresh_invite_link(group: dict, exclude_client: TelegramClient | None = None, bot=None) -> str | None:
+    chat_id = group["chat_id"]
+    if bot is not None:
+        try:
+            invite = await bot.create_chat_invite_link(chat_id)
+            if getattr(invite, "invite_link", None):
+                return invite.invite_link
+        except Exception:
+            pass
+        try:
+            chat = await bot.get_chat(chat_id)
+            if getattr(chat, "username", None):
+                return f"https://t.me/{chat.username}"
+            if getattr(chat, "invite_link", None):
+                return chat.invite_link
+        except Exception:
+            pass
+        try:
+            link = await bot.export_chat_invite_link(chat_id)
+            if link:
+                return link
+        except Exception:
+            pass
+
+    for other_client in list(clients.values()):
+        if other_client is exclude_client:
+            continue
+        try:
+            peer = await other_client.get_input_entity(chat_id)
+        except Exception:
+            continue
+        try:
+            entity = await other_client.get_entity(peer)
+            if getattr(entity, "username", None):
+                return f"https://t.me/{entity.username}"
+        except Exception:
+            pass
+        try:
+            if hasattr(peer, "chat_id") and not hasattr(peer, "channel_id"):
+                full = await other_client(GetFullChatRequest(peer.chat_id))
+            else:
+                full = await other_client(GetFullChannelRequest(peer))
+            exp = getattr(getattr(full, "full_chat", None), "exported_invite", None)
+            if getattr(exp, "link", None):
+                return exp.link
+        except Exception:
+            pass
+        try:
+            exp = await other_client(ExportChatInviteRequest(peer))
+            if getattr(exp, "link", None):
+                return exp.link
+        except Exception:
+            pass
+    return None
+
+
+async def resolve_group(client: TelegramClient, group: dict, bot=None, force_join: bool = False):
+    if not force_join:
+        try:
+            return await client.get_input_entity(group["chat_id"])
+        except (ValueError, TypeError):
+            pass
+        await client.get_dialogs(limit=300)
+        try:
+            return await client.get_input_entity(group["chat_id"])
+        except (ValueError, TypeError):
+            pass
+
+    saved_link = group.get("link")
+    joined = False
+    last_err = None
+    if saved_link:
+        try:
+            await join_by_link(client, saved_link)
+            joined = True
+        except Exception as e:
+            last_err = e
+
+    if not joined:
+        fresh_link = await fetch_fresh_invite_link(group, exclude_client=client, bot=bot)
+        if fresh_link and fresh_link != saved_link:
+            db.update_group_link(group["id"], fresh_link)
+            group["link"] = fresh_link
+            await join_by_link(client, fresh_link)
+            joined = True
+        elif fresh_link and not saved_link:
+            db.update_group_link(group["id"], fresh_link)
+            group["link"] = fresh_link
+            await join_by_link(client, fresh_link)
+            joined = True
+
+    if not joined:
+        if last_err:
+            raise last_err
+        raise RuntimeError("not a member of the group (no working invite link)")
+
     await client.get_dialogs(limit=50)
     return await client.get_input_entity(group["chat_id"])
+
+
+NOT_JOINED_ERRORS = tuple(
+    e
+    for e in (
+        errors.ChannelPrivateError,
+        errors.ChatWriteForbiddenError,
+        getattr(errors, "UserNotParticipantError", None),
+    )
+    if e is not None
+)
 
 
 async def send_ad(client: TelegramClient, peer, text: str, topic_id: int | None = None):
@@ -436,12 +587,20 @@ async def send_ad(client: TelegramClient, peer, text: str, topic_id: int | None 
         await client.send_message(peer, text, parse_mode="html", reply_to=reply_to)
 
 
-async def fetch_topics(group: dict) -> list[tuple[int, str]] | None:
+async def send_ad_with_autojoin(client: TelegramClient, group: dict, peer, text: str, topic_id: int | None = None, bot=None):
+    try:
+        await send_ad(client, peer, text, topic_id)
+    except NOT_JOINED_ERRORS:
+        peer = await resolve_group(client, group, bot=bot, force_join=True)
+        await send_ad(client, peer, text, topic_id)
+
+
+async def fetch_topics(group: dict, bot=None) -> list[tuple[int, str]] | None:
     """Topics of a forum group via the userbots; None if the group has no topics."""
     last_error = None
     for acc_id, client in list(clients.items()):
         try:
-            peer = await resolve_group(client, group)
+            peer = await resolve_group(client, group, bot=bot)
             entity = await client.get_entity(peer)
             if not getattr(entity, "forum", False):
                 return None
@@ -490,14 +649,14 @@ async def run_round(app: Application, chat_id: int, group: dict, topic: tuple[in
             pool = random.sample(ads, len(ads))
         ad = pool.pop()
         try:
-            peer = await resolve_group(client, group)
+            peer = await resolve_group(client, group, bot=app.bot)
             wait = last_sent + GAP_SECONDS - time.monotonic()
             if last_sent and wait > 0:
                 lines.append(f"{label}: waiting {int(wait)}s…")
                 await update_status()
                 await asyncio.sleep(wait)
                 lines.pop()
-            await send_ad(client, peer, ad["text"], topic[0] if topic else None)
+            await send_ad_with_autojoin(client, group, peer, ad["text"], topic[0] if topic else None, bot=app.bot)
             last_sent = time.monotonic()
             sent += 1
             lines.append(f"{label}: sent ad #{ad['id']}")
@@ -526,6 +685,8 @@ async def start_round(update: Update, context: ContextTypes.DEFAULT_TYPE, group:
     if round_running:
         await update.effective_chat.send_message("A round is already running. Wait for it to finish and try again.")
         return
+    if topic:
+        db.record_topic_usage(group["id"], topic[0], topic[1])
     round_running = True
     chat_id = update.effective_chat.id
 
@@ -536,6 +697,231 @@ async def start_round(update: Update, context: ContextTypes.DEFAULT_TYPE, group:
         except Exception:
             log.exception("round failed")
             await context.bot.send_message(chat_id, "Round crashed, check logs.")
+        finally:
+            round_running = False
+
+    context.application.create_task(job())
+
+
+def daily_now() -> datetime:
+    return datetime.now(DAILY_TZ)
+
+
+def time_until_midnight(now: datetime) -> str:
+    next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    secs = max(0, int((next_midnight - now).total_seconds()))
+    hours, rem = divmod(secs, 3600)
+    minutes = rem // 60
+    if hours and minutes:
+        return f"{hours}h {minutes}m"
+    if hours:
+        return f"{hours}h"
+    if minutes:
+        return f"{minutes}m"
+    return "<1m"
+
+
+async def pick_daily_topic(
+    group: dict,
+    order: list[dict],
+    account_locks: dict[int, asyncio.Lock],
+    bot=None,
+) -> tuple[int, str] | None:
+    topics = None
+    found = False
+    for acc in order:
+        lock = account_locks[acc["id"]]
+        async with lock:
+            client = clients.get(acc["id"])
+            if not client:
+                continue
+            try:
+                peer = await resolve_group(client, group, bot=bot)
+                entity = await client.get_entity(peer)
+                if not getattr(entity, "forum", False):
+                    return None
+                res = await client(
+                    GetForumTopicsRequest(peer, offset_date=None, offset_id=0, offset_topic=0, limit=100)
+                )
+                topics = [
+                    (t.id, t.title)
+                    for t in res.topics
+                    if getattr(t, "title", None) and t.id != GENERAL_TOPIC_ID and not getattr(t, "closed", False)
+                ]
+                found = True
+                break
+            except DEAD_SESSION_ERRORS:
+                continue
+            except Exception:
+                continue
+    if not found:
+        top = db.get_most_used_topic(group["id"])
+        if top:
+            title = top["topic_title"] or ("General" if top["topic_id"] == GENERAL_TOPIC_ID else str(top["topic_id"]))
+            return (top["topic_id"], title)
+        return None
+    open_map = {GENERAL_TOPIC_ID: "General", **{tid: title for tid, title in (topics or [])}}
+    for row in db.list_topic_usage(group["id"]):
+        tid = row["topic_id"]
+        if tid in open_map:
+            return (tid, open_map[tid])
+    return (GENERAL_TOPIC_ID, "General")
+
+
+async def run_daily(
+    app: Application,
+    chat_id: int,
+    groups: list[dict],
+    accounts: list[dict],
+    ads: list[dict],
+) -> int:
+    group_status = [f"• {html.escape(g['title'] or str(g['chat_id']))}: starting…" for g in groups]
+    header = (
+        f"Daily post – {len(groups)} group(s), {len(accounts)} account(s), "
+        f"{GAP_SECONDS}s gap per group"
+    )
+    status = await app.bot.send_message(
+        chat_id,
+        header + "\n\n" + "\n".join(group_status),
+        parse_mode=ParseMode.HTML,
+    )
+    status_lock = asyncio.Lock()
+    last_edit = 0.0
+
+    async def update_status(force: bool = False, footer: str = ""):
+        nonlocal last_edit
+        async with status_lock:
+            now = time.monotonic()
+            if not force and now - last_edit < 2.0:
+                return
+            last_edit = now
+            body = header + "\n\n" + "\n".join(group_status)
+            if footer:
+                body += "\n\n" + footer
+            if len(body) > 4000:
+                body = body[:3990] + "\n…"
+            try:
+                await status.edit_text(body, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+
+    account_locks = {a["id"]: asyncio.Lock() for a in accounts}
+    account_last_sent: dict[int, float] = {}
+
+    async def post_group(idx: int, group: dict) -> int:
+        title = html.escape(group["title"] or str(group["chat_id"]))
+        order = accounts[idx % len(accounts) :] + accounts[: idx % len(accounts)]
+        topic = await pick_daily_topic(group, order, account_locks, bot=app.bot)
+        topic_label = f" ({html.escape(topic[1])})" if topic else ""
+        pool: list[dict] = []
+        sent = 0
+        failed = 0
+        last_sent = 0.0
+
+        def set_line(done: bool = False):
+            extra = f" ({failed} failed)" if failed else ""
+            mark = " ✓" if done else ""
+            group_status[idx] = f"• {title}{topic_label}: {sent}/{len(order)} sent{extra}{mark}"
+
+        set_line()
+        await update_status()
+
+        for acc in order:
+            if not pool:
+                pool = random.sample(ads, len(ads))
+            ad = pool.pop()
+            if last_sent:
+                wait = last_sent + GAP_SECONDS - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            async with account_locks[acc["id"]]:
+                client = clients.get(acc["id"])
+                if not client:
+                    failed += 1
+                    set_line()
+                    await update_status()
+                    continue
+                acc_prev = account_last_sent.get(acc["id"], 0.0)
+                if acc_prev:
+                    acc_wait = acc_prev + ACCOUNT_SEND_GAP - time.monotonic()
+                    if acc_wait > 0:
+                        await asyncio.sleep(acc_wait)
+                try:
+                    peer = await resolve_group(client, group, bot=app.bot)
+                    await send_ad_with_autojoin(client, group, peer, ad["text"], topic[0] if topic else None, bot=app.bot)
+                    now = time.monotonic()
+                    account_last_sent[acc["id"]] = now
+                    last_sent = now
+                    sent += 1
+                except DEAD_SESSION_ERRORS as e:
+                    db.set_account_active(acc["id"], False)
+                    clients.pop(acc["id"], None)
+                    failed += 1
+                    log.warning("daily: account #%s session dead (%s)", acc["id"], type(e).__name__)
+                except (
+                    errors.FloodWaitError,
+                    errors.PeerFloodError,
+                    errors.ChatWriteForbiddenError,
+                    errors.UserBannedInChannelError,
+                    errors.ChannelPrivateError,
+                ) as e:
+                    failed += 1
+                    log.warning("daily: account #%s failed in %s (%s)", acc["id"], group["chat_id"], type(e).__name__)
+                except Exception:
+                    failed += 1
+                    log.exception("daily: send failed for account %s in group %s", acc["id"], group["chat_id"])
+            set_line()
+            await update_status()
+
+        set_line(done=True)
+        await update_status()
+        return sent
+
+    results = await asyncio.gather(*(post_group(i, g) for i, g in enumerate(groups)))
+    total_sent = sum(results)
+    total_target = len(groups) * len(accounts)
+    await update_status(
+        force=True,
+        footer=f"Done: {total_sent}/{total_target} sent across {len(groups)} group(s).",
+    )
+    return total_sent
+
+
+@control_only
+async def cmd_daily(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global round_running
+    now = daily_now()
+    today = now.strftime("%Y-%m-%d")
+    if db.get_setting(DAILY_LAST_DATE_KEY) == today:
+        tz_label = now.tzname() or DAILY_TZ_NAME
+        await update.message.reply_text(
+            f"Daily post already used today. Resets at 12:00 AM {tz_label} (in {time_until_midnight(now)})."
+        )
+        return
+    if round_running:
+        await update.message.reply_text("A round is already running. Wait for it to finish and try again.")
+        return
+    groups = db.list_groups()
+    if not groups:
+        await update.message.reply_text("No groups available right now.")
+        return
+    accounts = [a for a in db.list_accounts(active_only=True) if a["id"] in clients]
+    ads = db.list_ads()
+    if not accounts or not ads:
+        await update.message.reply_text("No online accounts or no ads right now, nothing was posted.")
+        return
+
+    round_running = True
+    db.set_setting(DAILY_LAST_DATE_KEY, today)
+    chat_id = update.effective_chat.id
+
+    async def job():
+        global round_running
+        try:
+            await run_daily(context.application, chat_id, groups, accounts, ads)
+        except Exception:
+            log.exception("daily round failed")
+            await context.bot.send_message(chat_id, "Daily round crashed, check logs.")
         finally:
             round_running = False
 
@@ -583,7 +969,7 @@ async def cb_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        topics = await fetch_topics(group)
+        topics = await fetch_topics(group, bot=context.bot)
     except Exception:
         log.exception("topics failed")
         await q.edit_message_text(f"Couldn't reach {title} with any account. Try again later.")
@@ -616,7 +1002,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     step = state["step"]
     try:
         if step == "password":
-            await login_password(update, state, text)
+            await login_password(update, context, state, text)
         elif step == "ad":
             ad_id = db.add_ad(update.message.text_html)
             pending.pop(update.effective_user.id, None)
@@ -636,12 +1022,12 @@ async def leave_group(bot, g: dict, public: bool) -> str:
         joined = 0
         for acc_id, client in list(clients.items()):
             try:
-                await resolve_group(client, g)
+                await resolve_group(client, g, bot=bot)
                 joined += 1
             except Exception as e:
                 log.warning("account #%s couldn't join %s: %s", acc_id, g["chat_id"], e)
             await asyncio.sleep(3)
-        note += f"\nPrivate group: {joined}/{len(clients)} online account(s) are in it. Accounts added later must join it themselves."
+        note += f"\nPrivate group: {joined}/{len(clients)} online account(s) are in it."
     try:
         await bot.leave_chat(g["chat_id"])
         note += "\nThe bot left the group."
@@ -710,6 +1096,7 @@ def main():
     app.add_handler(CommandHandler("groups", cmd_groups))
     app.add_handler(CommandHandler("delgroup", cmd_delgroup))
     app.add_handler(CommandHandler("post", cmd_post))
+    app.add_handler(CommandHandler("daily", cmd_daily))
     app.add_handler(CallbackQueryHandler(cb_post, pattern=r"^post:\d+:\d+(:\d+)?$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.run_polling(allowed_updates=Update.ALL_TYPES)

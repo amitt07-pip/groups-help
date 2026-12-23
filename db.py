@@ -118,7 +118,12 @@ def get_group(group_id):
     return _one("SELECT * FROM groups WHERE id=?", (group_id,))
 
 
+def update_group_link(group_id, link):
+    _run("UPDATE groups SET link=? WHERE id=?", (link, group_id))
+
+
 def delete_group(group_id):
+    _run("DELETE FROM topic_usage WHERE group_id=?", (group_id,))
     return _run("DELETE FROM groups WHERE id=?", (group_id,)).rowcount
 
 
@@ -128,9 +133,45 @@ _conn.executescript(
         key TEXT PRIMARY KEY,
         value TEXT
     );
+    CREATE TABLE IF NOT EXISTS topic_usage (
+        group_id INTEGER NOT NULL,
+        topic_id INTEGER NOT NULL,
+        topic_title TEXT,
+        count INTEGER NOT NULL DEFAULT 0,
+        last_used_at INTEGER NOT NULL,
+        PRIMARY KEY (group_id, topic_id)
+    );
     """
 )
 _conn.commit()
+
+
+# topic usage
+def record_topic_usage(group_id, topic_id, topic_title=None):
+    _run(
+        "INSERT INTO topic_usage (group_id, topic_id, topic_title, count, last_used_at) VALUES (?, ?, ?, 1, ?) "
+        "ON CONFLICT(group_id, topic_id) DO UPDATE SET "
+        "count = topic_usage.count + 1, "
+        "topic_title = COALESCE(excluded.topic_title, topic_usage.topic_title), "
+        "last_used_at = excluded.last_used_at",
+        (group_id, topic_id, topic_title, int(time.time())),
+    )
+
+
+def list_topic_usage(group_id):
+    return _all(
+        "SELECT topic_id, topic_title, count, last_used_at FROM topic_usage WHERE group_id=? "
+        "ORDER BY count DESC, last_used_at DESC",
+        (group_id,),
+    )
+
+
+def get_most_used_topic(group_id):
+    return _one(
+        "SELECT topic_id, topic_title, count, last_used_at FROM topic_usage WHERE group_id=? "
+        "ORDER BY count DESC, last_used_at DESC LIMIT 1",
+        (group_id,),
+    )
 
 
 # settings
